@@ -27,7 +27,7 @@ until a second method actually needs it.
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple, Union
+from typing import Any, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -281,7 +281,7 @@ def _simdinov2_patch_masks(
 
 @dataclass
 class SimDINOv2Output(ModelOutput):
-    """Structured output of the :class:`SimDINOv2` SSL method."""
+    """Internal training result returned by :func:`_simdinov2_step`."""
 
     loss: torch.Tensor = None
     loss_cls: torch.Tensor = None
@@ -538,6 +538,83 @@ def _simdinov2_step(
     )
 
 
+def _simdinov2_forward(
+    module: Module,
+    batch: dict[str, Any],
+    stage: str,
+    loss_fn: Optional[nn.Module],
+    has_cls: bool,
+    grid_size: Optional[Tuple[int, int]] = None,
+) -> dict[str, torch.Tensor]:
+    """Dispatch a named-view or single-image batch through SimDINOv2."""
+    if "image" in batch:
+        out = {
+            "embedding": _teacher_embedding(module.backbone, batch["image"], has_cls)
+        }
+        if "label" in batch:
+            out["label"] = batch["label"]
+        return out
+
+    views = batch.get("views", batch)
+    if not isinstance(views, dict):
+        raise ValueError("SimDINOv2 expects named views in a dict")
+    global_views = [view for key, view in views.items() if key.startswith("global")]
+    local_views = [view for key, view in views.items() if key.startswith("local")]
+    if not global_views:
+        raise ValueError(
+            "SimDINOv2 requires named global views (e.g. 'global_0', 'global_1')"
+        )
+
+    labels = global_views[0].get("label")
+    out: dict[str, torch.Tensor] = {}
+    if labels is not None:
+        out["label"] = torch.cat([view["label"] for view in global_views], dim=0)
+    global_images = [view["image"] for view in global_views]
+
+    if not module.training:
+        out["embedding"] = _teacher_embedding(
+            module.backbone, torch.cat(global_images, dim=0), has_cls
+        )
+        return out
+
+    if loss_fn is None:
+        raise ValueError(
+            "SimDINOv2 training requires a loss. When using spt.Module, pass "
+            "simdinov2_loss=spt.losses.SimDINOv2Loss()."
+        )
+
+    output = _simdinov2_step(
+        module,
+        global_images,
+        [view["image"] for view in local_views],
+        loss_fn=loss_fn,
+        has_cls=has_cls,
+        grid_size=grid_size,
+    )
+    out["embedding"] = output.embedding
+    out["loss"] = output.loss
+    module.log(
+        f"{stage}/loss",
+        output.loss,
+        on_step=True,
+        on_epoch=True,
+        sync_dist=True,
+        prog_bar=True,
+    )
+    for name in (
+        "loss_cls",
+        "loss_patch",
+        "comp_loss",
+        "expa_loss",
+        "global_comp_loss",
+    ):
+        value = getattr(output, name)
+        if value is not None:
+            out[name] = value
+            module.log(f"{stage}/simdinov2_{name}", value, on_step=True, sync_dist=True)
+    return out
+
+
 class SimDINOv2(Module):
     """SimDINOv2: cosine self-distillation with a coding rate and masked patches.
 
@@ -557,8 +634,9 @@ class SimDINOv2(Module):
     local crop unmasked. Masked positions are drawn per ``(view, sample)`` row by
     :func:`_simdinov2_patch_masks`, whose ``True`` means masked.
 
-    For the composable ``(batch, stage)`` form used with :class:`spt.Module
-    <stable_pretraining.Module>`, see :func:`stable_pretraining.forward.simdinov2`.
+    The forward method implements the ``(batch, stage) -> dict`` contract of
+    :class:`~stable_pretraining.Module`. The same dispatch is available as
+    :func:`stable_pretraining.forward.simdinov2` for users composing an ``spt.Module``.
 
     Args:
         encoder_name: timm ViT name or a pre-built ``nn.Module``. Multi-crop
@@ -602,11 +680,17 @@ class SimDINOv2(Module):
         ::
 
             model = SimDINOv2("vit_small_patch16_224")
-            out = model(
-                global_views=[torch.randn(8, 3, 224, 224) for _ in range(2)],
-                local_views=[torch.randn(8, 3, 96, 96) for _ in range(6)],
-            )
-            out.loss.backward()
+            batch = {
+                **{
+                    f"global_{i}": {"image": torch.randn(8, 3, 224, 224)}
+                    for i in range(2)
+                },
+                **{
+                    f"local_{i}": {"image": torch.randn(8, 3, 96, 96)} for i in range(6)
+                },
+            }
+            out = model(batch, stage="fit")
+            out["loss"].backward()
     """
 
     def __init__(
@@ -726,40 +810,27 @@ class SimDINOv2(Module):
 
     def forward(
         self,
-        global_views: Optional[Sequence[torch.Tensor]] = None,
-        local_views: Optional[Sequence[torch.Tensor]] = None,
-        images: Optional[torch.Tensor] = None,
-    ) -> SimDINOv2Output:
-        """Run one SimDINOv2 step, or embed images for evaluation.
+        batch: dict[str, Any],
+        stage: str,
+    ) -> dict[str, torch.Tensor]:
+        """Run a SimDINOv2 training or evaluation step.
 
         Args:
-            global_views: Global crops, each ``[B, 3, H, W]``. The teacher sees
-                them unmasked and the student sees them masked.
-            local_views: Local crops, each ``[B, 3, h, w]``, seen unmasked by the
-                student only.
-            images: Evaluation-only batch ``[B, 3, H, W]``. Returns the teacher
-                embedding with a zero loss.
+            batch: Dict containing named global/local views, or a single
+                ``"image"`` tensor for evaluation. Each view is a dict with an
+                ``"image"`` tensor and optional ``"label"``.
+            stage: Lightning stage, such as ``"fit"``, ``"validate"``, or
+                ``"test"``.
 
         Returns:
-            SimDINOv2Output: The loss and detached diagnostics.
-
-        Raises:
-            ValueError: If neither ``global_views`` nor ``images`` is given.
+            Dict containing the detached teacher ``"embedding"``, optional
+            ``"label"``, and the scalar ``"loss"`` plus loss diagnostics during
+            training.
         """
-        if images is not None:
-            embedding = _teacher_embedding(self.backbone, images, self._has_cls)
-            return SimDINOv2Output(
-                loss=torch.zeros((), device=embedding.device, dtype=embedding.dtype),
-                embedding=embedding,
-            )
-
-        if not global_views:
-            raise ValueError("SimDINOv2.forward needs global_views or images")
-
-        return _simdinov2_step(
+        return _simdinov2_forward(
             self,
-            global_views,
-            local_views or [],
+            batch,
+            stage,
             loss_fn=self.loss_fn,
             has_cls=self._has_cls,
             grid_size=self.grid_size,

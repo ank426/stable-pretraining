@@ -1,6 +1,5 @@
 """SimDINOv2 method-level tests: view ordering, forward function, Manager resume."""
 
-import types
 from unittest.mock import patch
 
 import lightning as pl
@@ -19,7 +18,10 @@ from stable_pretraining.methods.simdinov2 import (
     _split_cls_patches,
 )
 
-pytestmark = pytest.mark.unit
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.filterwarnings("ignore:.*self.log.*"),
+]
 
 B = 4
 N_GLOBAL = 2
@@ -79,7 +81,7 @@ def test_student_views_reach_the_loss_globals_first():
     model.loss_fn = recorder
     global_views, local_views = _views()
 
-    model(global_views=global_views, local_views=local_views)
+    model(_batch(global_views, local_views), stage="fit")
 
     student = recorder.calls[0]["student_cls_feats"]
     teacher = recorder.calls[0]["teacher_cls_feats"]
@@ -100,7 +102,7 @@ def test_patch_features_are_gathered_at_masked_positions_only():
     model = _model()
     recorder = _RecordingLoss()
     model.loss_fn = recorder
-    model(global_views=_views()[0])
+    model(_batch(_views()[0], []), stage="fit")
 
     call = recorder.calls[0]
     n_masked = int(call["patch_mask"].sum())
@@ -119,14 +121,14 @@ def test_prefix_tokens_are_excluded_from_patches(vit_kwargs):
     model.loss_fn = recorder
     global_views, local_views = _views()
 
-    out = model(global_views=global_views, local_views=local_views)
-    out.loss.backward()
+    out = model(_batch(global_views, local_views), stage="fit")
+    out["loss"].backward()
 
     call = recorder.calls[0]
     assert call["patch_mask"].shape == (N_GLOBAL * B, 16)
     assert call["student_patch_feats"].shape[0] == int(call["patch_mask"].sum())
-    assert torch.isfinite(out.loss)
-    assert out.embedding.shape == (N_GLOBAL * B, 24)
+    assert torch.isfinite(out["loss"])
+    assert out["embedding"].shape == (N_GLOBAL * B, 24)
 
 
 def _module_from(model):
@@ -153,7 +155,6 @@ def _batch(global_views, local_views, labels=None):
     return batch
 
 
-@pytest.mark.filterwarnings("ignore:.*self.log.*")
 @pytest.mark.filterwarnings("ignore:.*no module registered.*")
 def test_forward_function_matches_method_class():
     model = _model()
@@ -161,12 +162,14 @@ def test_forward_function_matches_method_class():
     global_views, local_views = _views()
 
     torch.manual_seed(123)
-    expected = model(global_views=global_views, local_views=local_views)
+    batch = _batch(global_views, local_views, torch.arange(B))
+    expected = model(batch, stage="fit")
     torch.manual_seed(123)
-    out = module(_batch(global_views, local_views, torch.arange(B)), stage="fit")
+    out = module(batch, stage="fit")
 
-    torch.testing.assert_close(out["loss"], expected.loss)
-    torch.testing.assert_close(out["embedding"], expected.embedding)
+    assert out.keys() == expected.keys()
+    for key in out:
+        torch.testing.assert_close(out[key], expected[key])
     assert out["embedding"].shape == (N_GLOBAL * B, 24)
     assert out["label"].shape == (N_GLOBAL * B,)
     out["loss"].backward()
@@ -177,15 +180,31 @@ def test_forward_function_eval_paths_return_teacher_embedding_without_loss():
     module = _module_from(_model()).eval()
     images = torch.randn(B, 3, 32, 32)
 
-    single = module({"image": images, "label": torch.arange(B)}, stage="validate")
+    labels = torch.arange(B)
+    single = module({"image": images, "label": labels}, stage="validate")
     assert "loss" not in single
     assert single["embedding"].shape == (B, 24)
     assert not single["embedding"].requires_grad
+    torch.testing.assert_close(single["label"], labels)
 
     global_views, local_views = _views()
     multi = module(_batch(global_views, local_views), stage="validate")
     assert "loss" not in multi
     assert multi["embedding"].shape == (N_GLOBAL * B, 24)
+
+
+def test_method_class_eval_accepts_named_views_without_computing_loss():
+    model = _model().eval()
+    global_views, local_views = _views()
+    batch = _batch(global_views, local_views, torch.arange(B))
+
+    with torch.no_grad():
+        out = model({"views": batch}, stage="validate")
+
+    assert "loss" not in out
+    assert out["embedding"].shape == (N_GLOBAL * B, 24)
+    assert out["label"].shape == (N_GLOBAL * B,)
+    assert not out["embedding"].requires_grad
 
 
 def test_forward_function_requires_loss_attribute():
@@ -226,19 +245,9 @@ class _MultiCropDataset(torch.utils.data.Dataset):
         return sample
 
 
-def _method_forward(self, batch, stage):
-    """Same ``(batch, stage)`` adapter the benchmarks bind onto method classes."""
-    global_views = [v["image"] for k, v in batch.items() if k.startswith("global")]
-    local_views = [v["image"] for k, v in batch.items() if k.startswith("local")]
-    output = SimDINOv2.forward(self, global_views=global_views, local_views=local_views)
-    self.log(f"{stage}/loss", output.loss, on_step=True)
-    return {"loss": output.loss, "embedding": output.embedding}
-
-
 def _build(entry):
     model = _model()
     if entry == "method":
-        model.forward = types.MethodType(_method_forward, model)
         model.optim = {"optimizer": {"type": "AdamW", "lr": 1e-3}}
         return model
     module = _module_from(model)
@@ -337,7 +346,7 @@ def test_manager_trains_and_resume_restores_ema_teacher(entry, tmp_path):
         restored = capture.snapshot[name]
         _assert_state_equal(restored["teacher"], saved[name]["teacher"])
         _assert_state_equal(restored["student"], saved[name]["student"])
-        torch.testing.assert_close(restored["ema"], saved[name]["ema"])
+        torch.testing.assert_close(restored["ema"], saved[name]["ema"], rtol=0, atol=0)
 
     assert trainer.global_step == 5
     assert all(torch.isfinite(p).all() for p in resumed.backbone.teacher.parameters())
@@ -352,12 +361,12 @@ def test_grad_checkpointing_is_honoured_and_leaves_results_unchanged():
         model.backbone.student.set_grad_checkpointing(checkpointing)
         global_views, local_views = _views()
         torch.manual_seed(1)
-        out = model(global_views=global_views, local_views=local_views)
-        out.loss.backward()
+        out = model(_batch(global_views, local_views), stage="fit")
+        out["loss"].backward()
         grads = {
             n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
         }
-        return out.loss.detach(), grads
+        return out["loss"].detach(), grads
 
     with patch.object(
         timm.models, "checkpoint_seq", wraps=timm.models.checkpoint_seq

@@ -1298,6 +1298,7 @@ def simdinov2(self, batch: dict[str, Any], stage: str) -> dict[str, torch.Tensor
               for multi-view batches and ``[B, D]`` for single-view batches
             - 'loss': Combined SimDINOv2 loss (training only)
             - 'label': Labels if present, repeated to match 'embedding'
+            - loss diagnostics: component terms during training
 
     Note:
         Introduced in Wu et al., "Simplifying DINO via Coding Rate
@@ -1340,63 +1341,12 @@ def simdinov2(self, batch: dict[str, Any], stage: str) -> dict[str, torch.Tensor
             )
     """
     # Deferred: ``methods`` imports the package root, which imports this module.
-    from .methods.simdinov2 import _has_cls_token, _simdinov2_step, _teacher_embedding
+    from .methods.simdinov2 import _has_cls_token, _simdinov2_forward
 
-    out = {}
-    has_cls = _has_cls_token(self.backbone.student)
-    global_views, local_views, all_views = _get_views_by_prefix(
-        batch, global_prefix="global", local_prefix="local"
-    )
-
-    if all_views is None:
-        out["embedding"] = _teacher_embedding(self.backbone, batch["image"], has_cls)
-        if "label" in batch:
-            out["label"] = batch["label"]
-        return out
-
-    if "label" in global_views[0]:
-        out["label"] = torch.cat([view["label"] for view in global_views], dim=0)
-    global_images = [view["image"] for view in global_views]
-
-    if not self.training:
-        out["embedding"] = _teacher_embedding(
-            self.backbone, torch.cat(global_images, dim=0), has_cls
-        )
-        return out
-
-    if not hasattr(self, "simdinov2_loss"):
-        raise ValueError(
-            "simdinov2 requires 'simdinov2_loss' (e.g. spt.losses.SimDINOv2Loss()). "
-            "Pass it when constructing the Module: "
-            "Module(..., simdinov2_loss=spt.losses.SimDINOv2Loss(), ...)"
-        )
-
-    output = _simdinov2_step(
+    return _simdinov2_forward(
         self,
-        global_images,
-        [view["image"] for view in local_views],
-        loss_fn=self.simdinov2_loss,
-        has_cls=has_cls,
+        batch,
+        stage,
+        loss_fn=getattr(self, "simdinov2_loss", None),
+        has_cls=_has_cls_token(self.backbone.student),
     )
-    out["embedding"] = output.embedding
-    out["loss"] = output.loss
-    self.log(
-        f"{stage}/loss",
-        out["loss"],
-        on_step=True,
-        on_epoch=True,
-        sync_dist=True,
-        prog_bar=True,
-    )
-    for name in (
-        "loss_cls",
-        "loss_patch",
-        "comp_loss",
-        "expa_loss",
-        "global_comp_loss",
-    ):
-        value = getattr(output, name)
-        if value is not None:
-            self.log(f"{stage}/simdinov2_{name}", value, on_step=True, sync_dist=True)
-
-    return out

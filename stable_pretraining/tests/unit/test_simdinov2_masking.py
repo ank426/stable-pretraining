@@ -23,7 +23,11 @@ import torch
 
 from stable_pretraining.methods.simdinov2 import _simdinov2_patch_masks
 
-pytestmark = [pytest.mark.unit, pytest.mark.cpu]
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.cpu,
+    pytest.mark.filterwarnings("ignore:.*self.log.*"),
+]
 
 
 class TestBatchedDriver:
@@ -337,15 +341,19 @@ class TestEndToEndWithLoss:
         globals_ = [torch.randn(b, 3, 32, 32, requires_grad=True) for _ in range(2)]
         locals_ = [torch.randn(b, 3, 16, 16, requires_grad=True) for _ in range(4)]
 
-        output = model(global_views=globals_, local_views=locals_)
-        assert torch.isfinite(output.loss)
-        assert output.embedding.shape == (2 * b, 24)
-        assert output.loss_cls is not None
-        assert output.loss_patch is not None
-        assert output.comp_loss is not None
-        assert output.expa_loss is not None
+        batch = {
+            **{f"global_{i}": {"image": view} for i, view in enumerate(globals_)},
+            **{f"local_{i}": {"image": view} for i, view in enumerate(locals_)},
+        }
+        output = model(batch, stage="fit")
+        assert torch.isfinite(output["loss"])
+        assert output["embedding"].shape == (2 * b, 24)
+        assert output["loss_cls"] is not None
+        assert output["loss_patch"] is not None
+        assert output["comp_loss"] is not None
+        assert output["expa_loss"] is not None
 
-        output.loss.backward()
+        output["loss"].backward()
         for g in globals_:
             assert g.grad is not None and g.grad.abs().sum() > 0
         for loc in locals_:

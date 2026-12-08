@@ -32,7 +32,6 @@ sys.path.append(str(Path(__file__).parent))
 from multicrop import (
     _global_t,
     _local_t,
-    attach_forward_and_optim,
     standard_callbacks,
     standard_trainer,
     val_transform,
@@ -120,21 +119,16 @@ def main():
     if grad_ckpt:
         # Only the student needs it: the teacher runs under no_grad.
         module.backbone.student.set_grad_checkpointing(True)
-    attach_forward_and_optim(
-        module,
-        SimDINOv2,
-        optim={
-            "optimizer": {
-                "type": "AdamW",
-                "lr": lr,
-                "weight_decay": 0.05,
-                "betas": (0.9, 0.95),
-            },
-            "scheduler": {"type": "LinearWarmupCosineAnnealing"},
-            "interval": "epoch",
+    module.optim = {
+        "optimizer": {
+            "type": "AdamW",
+            "lr": lr,
+            "weight_decay": 0.05,
+            "betas": (0.9, 0.95),
         },
-        use_local=True,
-    )
+        "scheduler": {"type": "LinearWarmupCosineAnnealing"},
+        "interval": "epoch",
+    }
 
     callbacks = [
         spt.callbacks.TeacherStudentCallback(
